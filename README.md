@@ -8,3 +8,6 @@ Work in progress. A high-performance GPU-accelerated graphics library made for W
 - Circles
 - Text rendering
 - Svg rendering
+
+## Credits
+- [NanoSVG](https://github.com/memononen/nanosvg)

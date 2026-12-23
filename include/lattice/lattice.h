@@ -151,8 +151,8 @@ public:
   void draw_rect(float x, float y, float w, float h, LatColor color, float radius = 0.0f);
   void draw_circle(float cx, float cy, float radius, LatColor color);
   void draw_texture(ID3D11ShaderResourceView* srv, float x, float y, float w, float h, float radius = 0.0f);
-  void draw_svg(const char* path, float view_box, float x, float y,
-                float size_dip, float stroke_dip, LatColor color);
+  void draw_svg(const char* svg, float x, float y, float size_dip, LatColor color);
+  void draw_svg_colored(const char* svg, float x, float y, float size_dip, float opacity = 1.0f);
   void draw_text(const std::wstring& text, float x, float y, float w, float h,
                  float size_dip, LatColor color,
                  LatWeight weight = LatWeight::Regular,

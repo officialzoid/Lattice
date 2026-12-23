@@ -1,11 +1,14 @@
 #include "lattice/lattice.h"
-#include "lattice/svg.h"
+
+#define NANOSVG_IMPLEMENTATION
+#include "svg.h"
 
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dwrite_3.h>
 #include <dxgi1_3.h>
 #include <cstring>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -99,6 +102,15 @@ PSOut ps_main(PSIn input) {
     float cov_a = (cov.r + cov.g + cov.b) * (1.0 / 3.0);
     o.color = float4(input.color.rgb * cov, cov_a);
     o.blend = float4(cov, cov_a);
+    return o;
+  }
+
+  if (input.type == 4) {
+    int2 tc = int2(input.uv + (p - input.rect.xy));
+    float4 texel = atlas.Load(int3(tc, 0));
+    float a = texel.a * input.color.a;
+    o.color = float4(srgb_to_linear(texel.rgb) * a, a);
+    o.blend = float4(a, a, a, a);
     return o;
   }
 
@@ -267,6 +279,7 @@ struct CachedGlyph {
 };
 
 struct CachedSvg {
+  int size;
   float w;
   float h;
   float u;
@@ -312,26 +325,6 @@ struct GlyphKeyHash {
   }
 };
 
-struct SvgKey {
-  std::string path;
-  uint32_t view_box_q;
-  uint32_t size_q;
-  uint32_t stroke_q;
-
-  bool operator==(const SvgKey& o) const {
-    return view_box_q == o.view_box_q && size_q == o.size_q &&
-           stroke_q == o.stroke_q && path == o.path;
-  }
-};
-
-struct SvgKeyHash {
-  size_t operator()(const SvgKey& k) const {
-    size_t h = std::hash<std::string>{}(k.path);
-    h ^= (size_t(k.size_q) << 20) ^ (size_t(k.stroke_q) << 8) ^ k.view_box_q;
-    return h;
-  }
-};
-
 struct LayoutKey {
   std::wstring text;
   uint32_t size_q;
@@ -355,6 +348,15 @@ struct LayoutKeyHash {
     return h;
   }
 };
+
+struct StringHash {
+  using is_transparent = void;
+  size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
+};
+
+uint32_t pack_rgba(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+  return uint32_t(r) | (uint32_t(g) << 8) | (uint32_t(b) << 16) | (uint32_t(a) << 24);
+}
 
 class MemFontFileStream : public IDWriteFontFileStream {
 public:
@@ -684,7 +686,7 @@ struct LatContext::Impl {
 
   std::unordered_map<GlyphKey, CachedGlyph, GlyphKeyHash> glyph_cache;
   std::vector<ComPtr<IDWriteFontFace>> atlas_faces;
-  std::unordered_map<SvgKey, CachedSvg, SvgKeyHash> svg_cache;
+  std::unordered_map<std::string, std::vector<CachedSvg>, StringHash, std::equal_to<>> svg_cache;
   std::unordered_map<LayoutKey, CachedTextLayout, LayoutKeyHash> layout_cache;
   uint64_t frame_index = 0;
 
@@ -701,8 +703,8 @@ struct LatContext::Impl {
   void reset_atlas();
   const CachedGlyph& get_or_rasterize_glyph(IDWriteFontFace* face, uint16_t glyph_index,
                                             float em_size_px, int phase_x);
-  const CachedSvg& get_or_rasterize_svg(const char* path, float view_box,
-                                        float size_px, float stroke_px);
+  CachedSvg get_or_rasterize_svg(const char* svg, int size_px);
+  void push_svg(const char* svg, float x, float y, float size_dip, LatColor color, uint32_t type);
   const CachedTextLayout& get_or_build_layout(const std::wstring& text, float max_w, float max_h,
                                             float size_dip, LatWeight weight,
                                             LatAlign align, LatFont font);
@@ -1157,12 +1159,12 @@ const CachedGlyph& LatContext::Impl::get_or_rasterize_glyph(IDWriteFontFace* fac
               uint8_t g = raw[i * 3 + 1];
               uint8_t b = raw[i * 3 + 2];
               uint8_t a = std::max({r, g, b});
-              rgba[i] = svg_detail::pack_rgba(r, g, b, a);
+              rgba[i] = pack_rgba(r, g, b, a);
             }
           } else {
             for (int i = 0; i < w * h; ++i) {
               uint8_t a = raw[i];
-              rgba[i] = svg_detail::pack_rgba(a, a, a, a);
+              rgba[i] = pack_rgba(a, a, a, a);
             }
           }
 
@@ -1200,22 +1202,21 @@ const CachedGlyph& LatContext::Impl::get_or_rasterize_glyph(IDWriteFontFace* fac
 }
 
 
-const CachedSvg& LatContext::Impl::get_or_rasterize_svg(const char* path, float view_box,
-                                                        float size_px, float stroke_px) {
-  uint32_t vb_q = uint32_t(std::roundf(view_box * 16.0f));
-  uint32_t sz_q = uint32_t(std::roundf(size_px * 4.0f));
-  uint32_t st_q = uint32_t(std::roundf(stroke_px * 16.0f));
-  SvgKey key{path, vb_q, sz_q, st_q};
-
-  auto it = svg_cache.find(key);
-  if (it != svg_cache.end()) { return it->second; }
+CachedSvg LatContext::Impl::get_or_rasterize_svg(const char* svg, int size_px) {
+  auto it = svg_cache.find(std::string_view(svg));
+  if (it != svg_cache.end()) {
+    for (const CachedSvg& entry : it->second) {
+      if (entry.size == size_px) { return entry; }
+    }
+  }
 
   CachedSvg cs = {};
-  SvgBitmap bmp = svg_rasterize(path, view_box, int(std::roundf(size_px)), stroke_px);
+  cs.size = size_px;
+  SvgBitmap bmp = svg_rasterize(svg, size_px <= ATLAS_SIZE ? size_px : 0);
   int ax = 0;
   int ay = 0;
 
-  if (bmp.w > 0 && bmp.h > 0 && alloc_atlas_rect(bmp.w, bmp.h, ax, ay)) {
+  if (bmp.w > 0 && alloc_atlas_rect(bmp.w, bmp.h, ax, ay)) {
     D3D11_BOX box = {UINT(ax), UINT(ay), 0, UINT(ax + bmp.w), UINT(ay + bmp.h), 1};
     upload_atlas(box, bmp.pixels.data(), UINT(bmp.w * 4));
     cs.w = float(bmp.w);
@@ -1226,8 +1227,32 @@ const CachedSvg& LatContext::Impl::get_or_rasterize_svg(const char* path, float 
     cs.valid = true;
   }
 
-  auto [ins, _] = svg_cache.emplace(std::move(key), cs);
-  return ins->second;
+  svg_cache[svg].push_back(cs);
+  return cs;
+}
+
+
+void LatContext::Impl::push_svg(const char* svg, float x, float y, float size_dip,
+                                LatColor color, uint32_t type) {
+  if (!initialized || !svg || color.a <= 0.0f) { return; }
+
+  CachedSvg cs = get_or_rasterize_svg(svg, int(std::roundf(size_dip * dpi)));
+  if (!cs.valid) { return; }
+
+  Instance inst = {};
+  inst.rect[0] = std::roundf(x * dpi) - cs.pad;
+  inst.rect[1] = std::roundf(y * dpi) - cs.pad;
+  inst.rect[2] = cs.w;
+  inst.rect[3] = cs.h;
+  active_clip(inst.clip[0], inst.clip[1], inst.clip[2], inst.clip[3]);
+  inst.color[0] = color.r;
+  inst.color[1] = color.g;
+  inst.color[2] = color.b;
+  inst.color[3] = color.a;
+  inst.u = cs.u;
+  inst.v = cs.v;
+  inst.type = type;
+  instances.push_back(inst);
 }
 
 
@@ -1787,28 +1812,13 @@ void LatContext::draw_texture(ID3D11ShaderResourceView* srv, float x, float y,
 }
 
 
-void LatContext::draw_svg(const char* path, float view_box, float x, float y,
-                          float size_dip, float stroke_dip, LatColor color) {
-  if (!impl || !impl->initialized || !path || color.a <= 0.0f) { return; }
+void LatContext::draw_svg(const char* svg, float x, float y, float size_dip, LatColor color) {
+  if (impl) { impl->push_svg(svg, x, y, size_dip, color, 3); }
+}
 
-  float stroke_px = (stroke_dip > 0.0f) ? std::max(1.0f, stroke_dip * impl->dpi) : 0.0f;
-  const CachedSvg& cs = impl->get_or_rasterize_svg(path, view_box, size_dip * impl->dpi, stroke_px);
-  if (!cs.valid) { return; }
 
-  Instance inst = {};
-  inst.rect[0] = std::roundf(x * impl->dpi) - cs.pad;
-  inst.rect[1] = std::roundf(y * impl->dpi) - cs.pad;
-  inst.rect[2] = cs.w;
-  inst.rect[3] = cs.h;
-  impl->active_clip(inst.clip[0], inst.clip[1], inst.clip[2], inst.clip[3]);
-  inst.color[0] = color.r;
-  inst.color[1] = color.g;
-  inst.color[2] = color.b;
-  inst.color[3] = color.a;
-  inst.u = cs.u;
-  inst.v = cs.v;
-  inst.type = 3;
-  impl->instances.push_back(inst);
+void LatContext::draw_svg_colored(const char* svg, float x, float y, float size_dip, float opacity) {
+  if (impl) { impl->push_svg(svg, x, y, size_dip, {0.0f, 0.0f, 0.0f, std::clamp(opacity, 0.0f, 1.0f)}, 4); }
 }
 
 
